@@ -32,9 +32,6 @@ defmodule PCA9685.DeviceTest do
       end)
 
       assert :ok = Device.pulse_width(pid, 0, 1500)
-
-      # Give the cast time to process
-      :sys.get_state(pid)
     end
 
     test "converts 1000µs (servo min) correctly", %{chip: chip} do
@@ -48,7 +45,6 @@ defmodule PCA9685.DeviceTest do
       end)
 
       assert :ok = Device.pulse_width(pid, 0, 1000)
-      :sys.get_state(pid)
     end
 
     test "converts 2000µs (servo max) correctly", %{chip: chip} do
@@ -62,7 +58,6 @@ defmodule PCA9685.DeviceTest do
       end)
 
       assert :ok = Device.pulse_width(pid, 0, 2000)
-      :sys.get_state(pid)
     end
 
     test "respects custom oscillator frequency", %{chip: chip} do
@@ -85,7 +80,6 @@ defmodule PCA9685.DeviceTest do
       end)
 
       assert :ok = Device.pulse_width(pid, 0, 1500)
-      :sys.get_state(pid)
     end
 
     test "works with different PWM frequencies", %{chip: chip} do
@@ -102,7 +96,6 @@ defmodule PCA9685.DeviceTest do
       end)
 
       assert :ok = Device.pulse_width(pid, 0, 1500)
-      :sys.get_state(pid)
     end
 
     test "clamps ticks to maximum of 4095", %{chip: chip} do
@@ -117,7 +110,6 @@ defmodule PCA9685.DeviceTest do
 
       # 100,000µs would be way more than 4095 ticks
       assert :ok = Device.pulse_width(pid, 0, 100_000)
-      :sys.get_state(pid)
     end
 
     test "works on all channels 0-15", %{chip: chip} do
@@ -130,8 +122,16 @@ defmodule PCA9685.DeviceTest do
         end)
 
         assert :ok = Device.pulse_width(pid, channel, 1500)
-        :sys.get_state(pid)
       end
+    end
+
+    test "returns the I2C error when the write fails" do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40, pwm_freq: 50)
+
+      Chip
+      |> expect(:set_channel_pwm, fn _chip, 0, 0, _ticks -> {:error, :enxio} end)
+
+      assert {:error, :enxio} = Device.pulse_width(pid, 0, 1500)
     end
 
     test "returns error for invalid channel" do
@@ -216,6 +216,15 @@ defmodule PCA9685.DeviceTest do
       assert microseconds in 1499..1501
     end
 
+    test "is zero for a channel that is fully off", %{chip: chip} do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40, pwm_freq: 50)
+
+      Chip
+      |> expect(:get_channel_pwm, fn ^chip, 0 -> {:ok, {0, 0x1000}} end)
+
+      assert {:ok, 0} = Device.get_pulse_width(pid, 0)
+    end
+
     test "round-trips with pulse_width/3", %{chip: chip} do
       {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40, pwm_freq: 50)
 
@@ -223,8 +232,7 @@ defmodule PCA9685.DeviceTest do
       Chip
       |> expect(:set_channel_pwm, fn ^chip, 0, 0, 305 -> {:ok, chip} end)
 
-      Device.pulse_width(pid, 0, 1500)
-      :sys.get_state(pid)
+      assert :ok = Device.pulse_width(pid, 0, 1500)
 
       # Read back should give approximately 1500µs
       Chip
@@ -237,6 +245,214 @@ defmodule PCA9685.DeviceTest do
     test "returns error for invalid channel" do
       assert {:error, _} = Device.get_pulse_width(self(), 16)
       assert {:error, _} = Device.get_pulse_width(self(), -1)
+    end
+  end
+
+  describe "channel/4" do
+    setup do
+      chip = %Chip{conn: %Wafer.Driver.Fake{}}
+
+      Chip
+      |> stub(:acquire, fn _opts -> {:ok, chip} end)
+      |> stub(:initialize, fn chip, _freq, _osc -> {:ok, chip} end)
+
+      {:ok, chip: chip}
+    end
+
+    test "sets the channel's ON and OFF counts", %{chip: chip} do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_channel_pwm, fn ^chip, 3, 0, 2048 -> {:ok, chip} end)
+
+      assert :ok = Device.channel(pid, 3, 0, 2048)
+    end
+
+    test "returns the I2C error when the write fails" do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_channel_pwm, fn _chip, 3, 0, 2048 -> {:error, :enxio} end)
+
+      assert {:error, :enxio} = Device.channel(pid, 3, 0, 2048)
+    end
+  end
+
+  describe "all/3" do
+    setup do
+      chip = %Chip{conn: %Wafer.Driver.Fake{}}
+
+      Chip
+      |> stub(:acquire, fn _opts -> {:ok, chip} end)
+      |> stub(:initialize, fn chip, _freq, _osc -> {:ok, chip} end)
+
+      {:ok, chip: chip}
+    end
+
+    test "sets every channel's ON and OFF counts", %{chip: chip} do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_all_pwm, fn ^chip, 0, 2048 -> {:ok, chip} end)
+
+      assert :ok = Device.all(pid, 0, 2048)
+    end
+
+    test "returns the I2C error when the write fails" do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_all_pwm, fn _chip, 0, 2048 -> {:error, :enxio} end)
+
+      assert {:error, :enxio} = Device.all(pid, 0, 2048)
+    end
+  end
+
+  describe "channel_off/2" do
+    setup do
+      chip = %Chip{conn: %Wafer.Driver.Fake{}}
+
+      Chip
+      |> stub(:acquire, fn _opts -> {:ok, chip} end)
+      |> stub(:initialize, fn chip, _freq, _osc -> {:ok, chip} end)
+
+      {:ok, chip: chip}
+    end
+
+    test "turns the channel fully off", %{chip: chip} do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_channel_full_off, fn ^chip, 3 -> {:ok, chip} end)
+
+      assert :ok = Device.channel_off(pid, 3)
+    end
+
+    test "returns the I2C error when the write fails" do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_channel_full_off, fn _chip, 3 -> {:error, :enxio} end)
+
+      assert {:error, :enxio} = Device.channel_off(pid, 3)
+    end
+
+    test "returns error for invalid channel" do
+      assert {:error, _} = Device.channel_off(self(), 16)
+      assert {:error, _} = Device.channel_off(self(), -1)
+    end
+  end
+
+  describe "all_off/1" do
+    setup do
+      chip = %Chip{conn: %Wafer.Driver.Fake{}}
+
+      Chip
+      |> stub(:acquire, fn _opts -> {:ok, chip} end)
+      |> stub(:initialize, fn chip, _freq, _osc -> {:ok, chip} end)
+
+      {:ok, chip: chip}
+    end
+
+    test "turns every channel fully off", %{chip: chip} do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_all_full_off, fn ^chip -> {:ok, chip} end)
+
+      assert :ok = Device.all_off(pid)
+    end
+
+    test "returns the I2C error when the write fails" do
+      {:ok, pid} = Device.start_link(bus: "i2c-1", address: 0x40)
+
+      Chip
+      |> expect(:set_all_full_off, fn _chip -> {:error, :enxio} end)
+
+      assert {:error, :enxio} = Device.all_off(pid)
+    end
+  end
+
+  describe "output enable pin" do
+    setup do
+      test_pid = self()
+      chip = %Chip{conn: %Wafer.Driver.Fake{}}
+
+      Chip
+      |> stub(:acquire, fn _opts -> {:ok, chip} end)
+      |> stub(:initialize, fn chip, _freq, _osc -> {:ok, chip} end)
+
+      Wafer.Driver.Circuits.GPIO
+      |> stub(:acquire, fn opts ->
+        send(test_pid, {:oe_acquired, opts})
+        {:ok, %Wafer.Driver.Fake{opts: :oe}}
+      end)
+
+      Wafer.GPIO.Wafer.Driver.Fake
+      |> stub(:write, fn conn, value ->
+        send(test_pid, {:oe_written, value})
+        {:ok, conn}
+      end)
+
+      Wafer.Release.Wafer.Driver.Fake
+      |> stub(:release, fn conn ->
+        send(test_pid, {:released, conn.opts})
+        :ok
+      end)
+
+      :ok
+    end
+
+    test "is driven low, enabling outputs, on open by default" do
+      {:ok, _pid} = Device.start_link(bus: "i2c-1", address: 0x40, oe_pin: 17)
+
+      assert_received {:oe_acquired, opts}
+      assert opts[:pin] == 17
+      assert opts[:initial_value] == 0
+      assert_received {:oe_written, 0}
+      refute_received {:oe_written, 1}
+    end
+
+    test "is opened high, disabling outputs, with `output_enabled: false`" do
+      {:ok, _pid} =
+        Device.start_link(bus: "i2c-1", address: 0x40, oe_pin: 17, output_enabled: false)
+
+      assert_received {:oe_acquired, opts}
+      assert opts[:initial_value] == 1
+      assert_received {:oe_written, 1}
+      refute_received {:oe_written, 0}
+    end
+
+    test "is driven low by `output_enable/1` after opening disabled" do
+      {:ok, pid} =
+        Device.start_link(bus: "i2c-1", address: 0x40, oe_pin: 17, output_enabled: false)
+
+      assert_received {:oe_written, 1}
+
+      assert :ok = Device.output_enable(pid)
+      assert_received {:oe_written, 0}
+    end
+
+    test "is left high and released when a device opened disabled is stopped" do
+      {:ok, pid} =
+        Device.start_link(bus: "i2c-1", address: 0x40, oe_pin: 17, output_enabled: false)
+
+      assert_received {:oe_written, 1}
+
+      assert :ok = PCA9685.release(pid)
+
+      assert_received {:oe_written, 1}
+      assert_received {:released, :oe}
+      refute_received {:oe_written, 0}
+    end
+
+    test "`output_enabled: false` without an `oe_pin` fails to start" do
+      Process.flag(:trap_exit, true)
+
+      assert {:error, reason} =
+               Device.start_link(bus: "i2c-1", address: 0x40, output_enabled: false)
+
+      assert reason =~ "oe_pin"
     end
   end
 

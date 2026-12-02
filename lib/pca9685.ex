@@ -10,12 +10,20 @@ defmodule PCA9685 do
       # With optional PWM frequency and output enable pin
       {:ok, pid} = PCA9685.acquire(bus: "i2c-1", address: 0x40, pwm_freq: 100, oe_pin: 17)
 
+      # With the outputs disabled until you enable them
+      {:ok, pid} = PCA9685.acquire(bus: "i2c-1", address: 0x40, oe_pin: 17, output_enabled: false)
+      :ok = PCA9685.Device.output_enable(pid)
+
       # With a name for supervision
       {:ok, pid} = PCA9685.acquire(bus: "i2c-1", address: 0x40, name: MyPWM)
 
       # Control channels
       PCA9685.Device.channel(pid, 0, 0, 2048)
       PCA9685.Device.all(pid, 0, 4095)
+
+      # Turn channels fully off
+      PCA9685.Device.channel_off(pid, 0)
+      PCA9685.Device.all_off(pid)
 
       # Release when done
       PCA9685.release(pid)
@@ -42,6 +50,9 @@ defmodule PCA9685 do
     * `:address` - (required) the I2C address, e.g. `0x40`
     * `:pwm_freq` - PWM frequency in Hz (default: 50, range: 24-1526)
     * `:oe_pin` - GPIO pin for output enable (optional)
+    * `:output_enabled` - whether the outputs are enabled when the device opens
+      (default: `true`). `false` drives the OE pin high until
+      `PCA9685.Device.output_enable/1` is called, and requires `:oe_pin`.
     * `:name` - GenServer name for registration (optional)
 
   ## Examples

@@ -19,7 +19,11 @@ defmodule PCA9685.Chip do
   require Logger
 
   @led0_on_l_addr 0x06
+  @led0_off_h_addr 0x09
   @all_led_on_l_addr 0xFA
+  @all_led_off_h_addr 0xFD
+
+  @led_full_off 0x10
 
   @ai 0x20
   @sleep 0x10
@@ -43,13 +47,17 @@ defmodule PCA9685.Chip do
   end
 
   @doc """
-  Initialise the PCA9685 device and set all outputs to off.
+  Initialise the PCA9685 device with every channel fully off.
+
+  The full-OFF bit is set before the chip is woken or its frequency changed, so
+  a chip that was already running stops pulsing straight away. Each channel
+  stays off until it is next set.
   """
   @spec initialize(t(), frequency :: pos_integer(), oscillator_freq :: pos_integer()) ::
           {:ok, t()} | {:error, term()}
   def initialize(%__MODULE__{} = chip, freq_hz, oscillator_freq \\ 25_000_000)
       when is_valid_pwm_frequency(freq_hz) do
-    with {:ok, chip} <- set_all_pwm(chip, 0, 0),
+    with {:ok, chip} <- set_all_full_off(chip),
          {:ok, chip} <- write_mode2(chip, <<@outdrv>>),
          {:ok, chip} <- write_mode1(chip, <<@ai ||| @allcall>>),
          :ok <- :timer.sleep(5),
@@ -89,9 +97,16 @@ defmodule PCA9685.Chip do
 
   @doc """
   Set a specific channel's PWM duty cycle.
+
+  The datasheet says the ON and OFF counts should never be equal, so equal
+  counts turn the channel fully off instead (see `set_channel_full_off/2`).
   """
   @spec set_channel_pwm(t(), channel :: 0..15, on :: 0..4095, off :: 0..4095) ::
           {:ok, t()} | {:error, term()}
+  def set_channel_pwm(%__MODULE__{} = chip, channel, count, count)
+      when is_valid_channel(channel) and is_valid_duty_cycle(count),
+      do: set_channel_full_off(chip, channel)
+
   def set_channel_pwm(%__MODULE__{} = chip, channel, on, off)
       when is_valid_channel(channel) and is_valid_duty_cycle(on) and is_valid_duty_cycle(off) do
     base_addr = @led0_on_l_addr + 4 * channel
@@ -103,9 +118,13 @@ defmodule PCA9685.Chip do
 
   @doc """
   Read a specific channel's PWM duty cycle.
+
+  The counts are read as the registers hold them, so a channel that is fully
+  off has bit 12 (`0x1000`) of its OFF count set, and one that is fully on has
+  bit 12 of its ON count set.
   """
   @spec get_channel_pwm(t(), channel :: 0..15) ::
-          {:ok, {on :: 0..4095, off :: 0..4095}} | {:error, term()}
+          {:ok, {on :: 0..8191, off :: 0..8191}} | {:error, term()}
   def get_channel_pwm(%__MODULE__{} = chip, channel) when is_valid_channel(channel) do
     base_addr = @led0_on_l_addr + 4 * channel
     read_led_registers(chip, base_addr)
@@ -116,8 +135,14 @@ defmodule PCA9685.Chip do
 
   @doc """
   Set all channels to the same PWM duty cycle.
+
+  Equal ON and OFF counts turn every channel fully off instead, as in
+  `set_channel_pwm/4`.
   """
   @spec set_all_pwm(t(), on :: 0..4095, off :: 0..4095) :: {:ok, t()} | {:error, term()}
+  def set_all_pwm(%__MODULE__{} = chip, count, count) when is_valid_duty_cycle(count),
+    do: set_all_full_off(chip)
+
   def set_all_pwm(%__MODULE__{} = chip, on, off)
       when is_valid_duty_cycle(on) and is_valid_duty_cycle(off) do
     write_led_registers(chip, @all_led_on_l_addr, on, off)
@@ -126,9 +151,33 @@ defmodule PCA9685.Chip do
   def set_all_pwm(_chip, _on, _off), do: {:error, "Invalid PWM values."}
 
   @doc """
-  Read all channels' PWM duty cycles.
+  Turn a channel fully off.
+
+  Sets the full-OFF bit in the channel's `LEDn_OFF_H` register, which holds the
+  output low whatever its ON and OFF counts are. The next write of counts to
+  the channel clears it.
   """
-  @spec get_all_pwm(t()) :: {:ok, list({on :: 0..4095, off :: 0..4095})} | {:error, term()}
+  @spec set_channel_full_off(t(), channel :: 0..15) :: {:ok, t()} | {:error, term()}
+  def set_channel_full_off(%__MODULE__{} = chip, channel) when is_valid_channel(channel),
+    do: Chip.write_register(chip, @led0_off_h_addr + 4 * channel, <<@led_full_off>>)
+
+  def set_channel_full_off(_chip, _channel), do: {:error, "Invalid channel."}
+
+  @doc """
+  Turn every channel fully off.
+
+  Sets the full-OFF bit in the `ALL_LED_OFF_H` register, which the datasheet
+  gives as the fastest way to shut every output down. Each channel stays off
+  until counts are next written to it.
+  """
+  @spec set_all_full_off(t()) :: {:ok, t()} | {:error, term()}
+  def set_all_full_off(%__MODULE__{} = chip),
+    do: Chip.write_register(chip, @all_led_off_h_addr, <<@led_full_off>>)
+
+  @doc """
+  Read all channels' PWM duty cycles, as `get_channel_pwm/2` reads each one.
+  """
+  @spec get_all_pwm(t()) :: {:ok, list({on :: 0..8191, off :: 0..8191})} | {:error, term()}
   def get_all_pwm(%__MODULE__{} = chip) do
     results =
       Enum.reduce_while(0..15, [], fn channel, acc ->

@@ -23,6 +23,28 @@ won't work on a Raspberry Pi without a level shifter of some kind.
 Your devices will be reset and you will be able to drive the outputs with your
 specified output frequency and duty cycle.
 
+### Turning outputs off
+
+Opening a device turns every channel fully off, and each channel stays off
+until you set it. To turn outputs off again, use `PCA9685.Device.channel_off/2`
+for one channel or `PCA9685.Device.all_off/1` for all of them. These set the
+chip's full-OFF bit, which is how the datasheet says to hold an output off.
+
+The datasheet also says a channel's ON and OFF counts should never be equal, so
+setting equal counts with `PCA9685.Device.channel/4` or `PCA9685.Device.all/3`
+turns the channel fully off instead.
+
+Writes return `:ok` once the chip has acknowledged them, or `{:error, reason}`
+if the I2C write fails.
+
+### Opening with the outputs disabled
+
+With an `oe_pin`, the device enables its outputs (drives OE low) when it opens.
+Pass `output_enabled: false` to open it with OE high instead, and call
+`PCA9685.Device.output_enable/1` when you're ready. The pin is opened high, so
+it is never driven low in between. Stopping the device drives OE high again
+whether or not the outputs were ever enabled.
+
 ## Installation
 
 If [available in Hex](https://hex.pm/docs/publish), the package can be installed

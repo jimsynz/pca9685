@@ -25,6 +25,12 @@ defmodule PCA9685.Device do
                       type: :non_neg_integer,
                       doc: "GPIO pin number for output enable (directly connected to OE\\ pin)."
                     ],
+                    output_enabled: [
+                      type: :boolean,
+                      default: true,
+                      doc:
+                        "Whether the OE pin enables the outputs (drives it low) when the device opens. Set to `false` to open with the outputs disabled (OE high) until `output_enable/1` is called. Requires `oe_pin` when `false`."
+                    ],
                     name: [
                       type: :any,
                       doc:
@@ -45,7 +51,10 @@ defmodule PCA9685.Device do
   alias PCA9685.Chip
   alias Wafer.Driver.Circuits.GPIO, as: GPIODriver
   alias Wafer.{GPIO, Release}
+  import Bitwise
   require Logger
+
+  @full_off_count 0x1000
 
   @doc """
   Returns the currently configured PWM frequency.
@@ -65,41 +74,78 @@ defmodule PCA9685.Device do
 
   @doc """
   Sets all channels to the specified duty cycle (0-4095).
+
+  Equal ON and OFF counts turn every channel fully off instead, as `all_off/1`
+  does.
+
+  Returns once the chip has acknowledged the write, or `{:error, reason}` if
+  the I2C write failed.
   """
   @spec all(GenServer.server(), 0..4095, 0..4095) :: :ok | {:error, term()}
   def all(server, on, off)
       when is_integer(on) and on in 0..4095 and is_integer(off) and off in 0..4095,
-      do: GenServer.cast(server, {:all, on, off})
+      do: GenServer.call(server, {:all, on, off})
 
   def all(_, _, _), do: {:error, "Invalid duty cycle (must be 0-4095)"}
 
   @doc """
+  Turns every channel fully off.
+
+  Sets the chip's `ALL_LED_OFF_H` full-OFF bit, which holds every output low
+  until its channel is next set.
+  """
+  @spec all_off(GenServer.server()) :: :ok | {:error, term()}
+  def all_off(server),
+    do: GenServer.call(server, :all_off)
+
+  @doc """
   Reads all channels' duty cycles.
 
-  Returns a list of 16 `{on, off}` tuples, one for each channel.
+  Returns a list of 16 `{on, off}` tuples, one for each channel, read as
+  `get_channel/2` reads them.
   """
-  @spec get_all(GenServer.server()) :: {:ok, list({0..4095, 0..4095})} | {:error, term()}
+  @spec get_all(GenServer.server()) :: {:ok, list({0..8191, 0..8191})} | {:error, term()}
   def get_all(server),
     do: GenServer.call(server, :get_all)
 
   @doc """
   Sets the channel (0-15) to a specified duty cycle (0-4095).
+
+  The datasheet says the ON and OFF counts should never be equal, so equal
+  counts turn the channel fully off instead, as `channel_off/2` does.
+
+  Returns once the chip has acknowledged the write, or `{:error, reason}` if
+  the I2C write failed.
   """
   @spec channel(GenServer.server(), 0..15, 0..4095, 0..4095) :: :ok | {:error, term()}
   def channel(server, channel, on, off)
       when is_integer(channel) and channel in 0..15 and
              is_integer(on) and on in 0..4095 and
              is_integer(off) and off in 0..4095,
-      do: GenServer.cast(server, {:channel, channel, on, off})
+      do: GenServer.call(server, {:channel, channel, on, off})
 
   def channel(_, _, _, _), do: {:error, "Invalid channel (0-15) or duty cycle (0-4095)"}
 
   @doc """
+  Turns the channel (0-15) fully off.
+
+  Sets the channel's full-OFF bit, which holds its output low until the channel
+  is next set.
+  """
+  @spec channel_off(GenServer.server(), 0..15) :: :ok | {:error, term()}
+  def channel_off(server, channel) when is_integer(channel) and channel in 0..15,
+    do: GenServer.call(server, {:channel_off, channel})
+
+  def channel_off(_, _), do: {:error, "Invalid channel (0-15)"}
+
+  @doc """
   Reads a channel's duty cycle.
 
-  Returns `{on, off}` values (0-4095).
+  Returns `{on, off}` counts as the chip's registers hold them: 0-4095, plus
+  bit 12 (`0x1000`) of the OFF count when the channel is fully off, or of the
+  ON count when it is fully on.
   """
-  @spec get_channel(GenServer.server(), 0..15) :: {:ok, {0..4095, 0..4095}} | {:error, term()}
+  @spec get_channel(GenServer.server(), 0..15) :: {:ok, {0..8191, 0..8191}} | {:error, term()}
   def get_channel(server, channel) when is_integer(channel) and channel in 0..15,
     do: GenServer.call(server, {:get_channel, channel})
 
@@ -114,7 +160,11 @@ defmodule PCA9685.Device do
   - 2000µs (2ms) for maximum position
 
   The conversion accounts for the configured oscillator frequency and PWM
-  frequency to calculate the correct register values.
+  frequency to calculate the correct register values. A pulse too short to
+  last one tick turns the channel fully off.
+
+  Returns once the chip has acknowledged the write, or `{:error, reason}` if
+  the I2C write failed.
 
   ## Example
 
@@ -126,7 +176,7 @@ defmodule PCA9685.Device do
   def pulse_width(server, channel, microseconds)
       when is_integer(channel) and channel in 0..15 and
              is_integer(microseconds) and microseconds > 0,
-      do: GenServer.cast(server, {:pulse_width, channel, microseconds})
+      do: GenServer.call(server, {:pulse_width, channel, microseconds})
 
   def pulse_width(_, _, _), do: {:error, "Invalid channel (0-15) or pulse width"}
 
@@ -135,8 +185,10 @@ defmodule PCA9685.Device do
 
   This is the inverse of `pulse_width/3`, converting the raw register values
   back to microseconds based on the configured oscillator and PWM frequency.
+  A channel that is fully off reads as 0.
   """
-  @spec get_pulse_width(GenServer.server(), 0..15) :: {:ok, pos_integer()} | {:error, term()}
+  @spec get_pulse_width(GenServer.server(), 0..15) ::
+          {:ok, non_neg_integer()} | {:error, term()}
   def get_pulse_width(server, channel) when is_integer(channel) and channel in 0..15,
     do: GenServer.call(server, {:get_pulse_width, channel})
 
@@ -184,12 +236,14 @@ defmodule PCA9685.Device do
     pwm_freq = Keyword.fetch!(opts, :pwm_freq)
     oscillator_freq = Keyword.fetch!(opts, :oscillator_freq)
     oe_pin = Keyword.get(opts, :oe_pin)
+    output_enabled? = Keyword.fetch!(opts, :output_enabled)
 
     Process.flag(:trap_exit, true)
 
     Logger.info("Connecting to PCA9685 device on #{bus}:#{inspect(address)}")
 
-    with {:ok, chip} <- Chip.acquire(bus: bus, address: address),
+    with :ok <- check_output_enable_pin(oe_pin, output_enabled?),
+         {:ok, chip} <- Chip.acquire(bus: bus, address: address),
          {:ok, chip} <- Chip.initialize(chip, pwm_freq, oscillator_freq) do
       state = %{
         chip: chip,
@@ -199,7 +253,7 @@ defmodule PCA9685.Device do
         address: address
       }
 
-      init_output_enable(state, oe_pin)
+      init_output_enable(state, oe_pin, output_enabled?)
     end
   end
 
@@ -208,8 +262,8 @@ defmodule PCA9685.Device do
     Logger.info("Disconnecting from PCA9685 device on #{bus}:#{inspect(address)}")
     Release.release(chip)
 
-    case Map.get(state, :oe) do
-      %GPIODriver{} = gpio ->
+    case state do
+      %{oe: gpio} ->
         GPIO.write(gpio, 1)
         Release.release(gpio)
 
@@ -252,6 +306,26 @@ defmodule PCA9685.Device do
   def handle_call(:output_disable, _from, state),
     do: {:reply, {:error, "No output enable pin configured"}, state}
 
+  def handle_call({:all, on, off}, _from, %{chip: chip} = state),
+    do: chip |> Chip.set_all_pwm(on, off) |> reply_to_write(state)
+
+  def handle_call({:channel, channel, on, off}, _from, %{chip: chip} = state),
+    do: chip |> Chip.set_channel_pwm(channel, on, off) |> reply_to_write(state)
+
+  def handle_call({:pulse_width, channel, microseconds}, _from, %{chip: chip} = state) do
+    ticks = microseconds_to_ticks(microseconds, state.pwm_freq, state.oscillator_freq)
+
+    chip
+    |> Chip.set_channel_pwm(channel, 0, ticks)
+    |> reply_to_write(state)
+  end
+
+  def handle_call(:all_off, _from, %{chip: chip} = state),
+    do: chip |> Chip.set_all_full_off() |> reply_to_write(state)
+
+  def handle_call({:channel_off, channel}, _from, %{chip: chip} = state),
+    do: chip |> Chip.set_channel_full_off(channel) |> reply_to_write(state)
+
   def handle_call(:get_all, _from, %{chip: chip} = state) do
     {:reply, Chip.get_all_pwm(chip), state}
   end
@@ -262,6 +336,9 @@ defmodule PCA9685.Device do
 
   def handle_call({:get_pulse_width, channel}, _from, %{chip: chip} = state) do
     case Chip.get_channel_pwm(chip, channel) do
+      {:ok, {_on, off}} when (off &&& @full_off_count) != 0 ->
+        {:reply, {:ok, 0}, state}
+
       {:ok, {_on, off}} ->
         microseconds = ticks_to_microseconds(off, state.pwm_freq, state.oscillator_freq)
         {:reply, {:ok, microseconds}, state}
@@ -271,29 +348,8 @@ defmodule PCA9685.Device do
     end
   end
 
-  @impl GenServer
-  def handle_cast({:all, on, off}, %{chip: chip} = state) do
-    case Chip.set_all_pwm(chip, on, off) do
-      {:ok, chip} -> {:noreply, %{state | chip: chip}}
-      {:error, _} -> {:noreply, state}
-    end
-  end
-
-  def handle_cast({:channel, channel, on, off}, %{chip: chip} = state) do
-    case Chip.set_channel_pwm(chip, channel, on, off) do
-      {:ok, chip} -> {:noreply, %{state | chip: chip}}
-      {:error, _} -> {:noreply, state}
-    end
-  end
-
-  def handle_cast({:pulse_width, channel, microseconds}, %{chip: chip} = state) do
-    ticks = microseconds_to_ticks(microseconds, state.pwm_freq, state.oscillator_freq)
-
-    case Chip.set_channel_pwm(chip, channel, 0, ticks) do
-      {:ok, chip} -> {:noreply, %{state | chip: chip}}
-      {:error, _} -> {:noreply, state}
-    end
-  end
+  defp reply_to_write({:ok, chip}, state), do: {:reply, :ok, %{state | chip: chip}}
+  defp reply_to_write({:error, _} = error, state), do: {:reply, error, state}
 
   defp microseconds_to_ticks(microseconds, pwm_freq, oscillator_freq) do
     prescale = round(oscillator_freq / 4096.0 / pwm_freq - 1 + 0.5)
@@ -308,11 +364,23 @@ defmodule PCA9685.Device do
     round(ticks * pulselength_us)
   end
 
-  defp init_output_enable(state, nil), do: {:ok, state}
+  defp check_output_enable_pin(nil, false),
+    do: {:error, "`output_enabled: false` needs an `oe_pin` to disable the outputs with"}
 
-  defp init_output_enable(state, pin) when is_integer(pin) do
-    with {:ok, gpio} <- GPIODriver.acquire(pin: pin, direction: :out),
-         {:ok, gpio} <- GPIO.write(gpio, 0) do
+  defp check_output_enable_pin(_oe_pin, _output_enabled?), do: :ok
+
+  defp oe_level(true = _output_enabled?), do: 0
+  defp oe_level(false = _output_enabled?), do: 1
+
+  defp init_output_enable(state, nil, _output_enabled?), do: {:ok, state}
+
+  # OE is active low. The line is opened at its final level so that a device
+  # opened disabled never drives OE low, not even briefly.
+  defp init_output_enable(state, pin, output_enabled?) when is_integer(pin) do
+    oe_level = oe_level(output_enabled?)
+
+    with {:ok, gpio} <- GPIODriver.acquire(pin: pin, direction: :out, initial_value: oe_level),
+         {:ok, gpio} <- GPIO.write(gpio, oe_level) do
       {:ok, Map.put(state, :oe, gpio)}
     end
   end
