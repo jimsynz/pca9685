@@ -53,7 +53,7 @@ by adding `pca9685` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:pca9685, "~> 1.1.0"}
+    {:pca9685, "~> 1.2.0"}
   ]
 end
 ```
